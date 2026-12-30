@@ -312,6 +312,8 @@ public sealed partial class JarvisController : IDisposable
 
     // ───────────── команды ─────────────
 
+    private AiChat? _ai;
+
     /// <summary>Единая точка входа для голосовых и текстовых команд (фраза активации уже снята).</summary>
     public async Task HandleCommandTextAsync(string text, bool fromVoice)
     {
@@ -339,6 +341,17 @@ public sealed partial class JarvisController : IDisposable
                 return;
             }
             if (Ui.AwaitingChoice && cmd.Intent is CommandIntent.Deny or CommandIntent.Stop) { Ui.AnswerChoice(null); return; }
+
+            // Не команда вообще (а не «не знаю программу») — отвечает нейросеть, если задан ключ.
+            if (cmd is { Intent: CommandIntent.Unknown, Target: null } && !Builder.IsActive
+                && !Ui.AwaitingConfirmation && !Ui.AwaitingChoice && !Ui.AwaitingPoint
+                && raw.Contains(' ') && (_ai ??= new AiChat(Paths.Root)).IsConfigured)
+            {
+                Message?.Invoke("Думаю…", NotifyLevel.Info);
+                var answer = await _ai.AskAsync(raw);
+                if (answer is not null) Reply(answer, NotifyLevel.Info, speech: answer);
+                return;
+            }
 
             await ExecuteRouteAsync(Router.Route(cmd, raw), cmd, raw);
         }
@@ -502,6 +515,7 @@ public sealed partial class JarvisController : IDisposable
             case StopReaction.Pause:
                 Stop.Pause.Pause();
                 Input.ReleaseAll();
+                _ai?.Cancel();
                 Tts.Cancel();
                 Message?.Invoke("Пауза (слово-стоп). Скажите «Джарвис, продолжи».", NotifyLevel.Warning);
                 break;
@@ -528,6 +542,7 @@ public sealed partial class JarvisController : IDisposable
     {
         Stop.StopAll();
         Ui.CancelAll();
+        _ai?.Cancel();
         Tts.Cancel();
         Input.ReleaseAll();
         CancelBenchmark();

@@ -1,0 +1,88 @@
+using System.IO;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace Jarvis.App.Services;
+
+/// <summary>
+/// Ответы на обычные вопросы через NVIDIA API (совместим с OpenAI).
+/// Ключ: %LOCALAPPDATA%\JARVIS\nvidia-key.txt. Модель (необязательно): nvidia-model.txt.
+/// Без файла с ключом ничего никуда не отправляется.
+/// </summary>
+public sealed class AiChat
+{
+    public const string DefaultModel = "z-ai/glm-5.3-flash";
+    private const string Endpoint = "https://integrate.api.nvidia.com/v1/chat/completions";
+    private const string SystemPrompt =
+        "Ты голосовой помощник Джарвис. Отвечай по-русски, коротко, одним-тремя предложениями, " +
+        "обычным текстом без разметки, списков и эмодзи: ответ будет прочитан вслух. Если не знаешь, так и скажи.";
+
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(30) };
+    private readonly string _keyFile;
+    private readonly string _modelFile;
+    private CancellationTokenSource? _current;
+
+    public AiChat(string dataDir)
+    {
+        _keyFile = Path.Combine(dataDir, "nvidia-key.txt");
+        _modelFile = Path.Combine(dataDir, "nvidia-model.txt");
+    }
+
+    public bool IsConfigured => ReadLine(_keyFile) is not null;
+
+    /// <summary>Прерывает текущий запрос (слово-стоп).</summary>
+    public void Cancel() => _current?.Cancel();
+
+    /// <summary>Возвращает ответ; null — запрос отменён. Ошибки — исключением с понятным текстом.</summary>
+    public async Task<string?> AskAsync(string question)
+    {
+        var key = ReadLine(_keyFile) ?? throw new InvalidOperationException("Нет ключа NVIDIA");
+        var model = ReadLine(_modelFile) ?? DefaultModel;
+        _current?.Cancel();
+        var cts = _current = new CancellationTokenSource();
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint);
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+            request.Content = JsonContent.Create(new
+            {
+                model,
+                max_tokens = 1024,
+                temperature = 0.5,
+                messages = new[]
+                {
+                    new { role = "system", content = SystemPrompt },
+                    new { role = "user", content = question },
+                },
+            });
+            using var response = await _http.SendAsync(request, cts.Token);
+            if (!response.IsSuccessStatusCode)
+                throw new InvalidOperationException($"NVIDIA API: ошибка {(int)response.StatusCode} (модель {model})");
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cts.Token));
+            var message = doc.RootElement.GetProperty("choices")[0].GetProperty("message");
+            var text = message.TryGetProperty("content", out var c) ? c.GetString() ?? "" : "";
+            text = Regex.Replace(text, "<think>.*?</think>", "", RegexOptions.Singleline);
+            text = Regex.Replace(text, "[*#`_]", "").Trim();
+            if (text.Length == 0) throw new InvalidOperationException("NVIDIA API: пустой ответ");
+            return cts.IsCancellationRequested ? null : text;
+        }
+        catch (OperationCanceledException)
+        {
+            if (cts.IsCancellationRequested) return null;
+            throw new InvalidOperationException("NVIDIA API не ответил за 30 секунд");
+        }
+    }
+
+    private static string? ReadLine(string file)
+    {
+        try
+        {
+            var s = File.Exists(file) ? File.ReadAllText(file).Trim() : "";
+            return s.Length == 0 ? null : s;
+        }
+        catch (IOException) { return null; }
+    }
+}
