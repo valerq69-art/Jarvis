@@ -61,13 +61,17 @@ public sealed class AiChat
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-            request.Content = JsonContent.Create(new
+            var body = new Dictionary<string, object>
             {
-                model,
-                max_tokens = 1024,
-                temperature = 0.5,
-                messages,
-            });
+                ["model"] = model,
+                ["max_tokens"] = 4096,
+                ["temperature"] = 0.5,
+                ["messages"] = messages,
+            };
+            // Nemotron по умолчанию долго «рассуждает» и может не дойти до самого ответа.
+            if (model.Contains("nemotron", StringComparison.OrdinalIgnoreCase))
+                body["chat_template_kwargs"] = new { enable_thinking = false };
+            request.Content = JsonContent.Create(body);
             using var response = await _http.SendAsync(request, cts.Token);
             if (!response.IsSuccessStatusCode)
                 throw new InvalidOperationException($"NVIDIA API: ошибка {(int)response.StatusCode} (модель {model})");
