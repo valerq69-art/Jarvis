@@ -442,6 +442,8 @@ public class PerformanceTests : IDisposable
         var bad = new Regex(@"\b(HttpClient|WebClient|WebRequest|TcpClient|UdpClient|System\.Net\.Sockets|ClientWebSocket)\b");
         var hits = Directory.GetFiles(src, "*.cs", SearchOption.AllDirectories)
             .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}"))
+            // Сознательное исключение: ответы нейросети (только если пользователь положил ключ).
+            .Where(f => Path.GetFileName(f) != "AiChat.cs")
             .Where(f => bad.IsMatch(File.ReadAllText(f))).ToList();
         Assert.Empty(hits);
     }
