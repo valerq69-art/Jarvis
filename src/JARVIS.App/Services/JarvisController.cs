@@ -348,7 +348,14 @@ public sealed partial class JarvisController : IDisposable
                 && raw.Contains(' ') && (_ai ??= new AiChat(Paths.Root)).IsConfigured)
             {
                 Message?.Invoke("Думаю…", NotifyLevel.Info);
-                var answer = await _ai.AskAsync(raw);
+                // Снимок экрана — только если в вопросе прямо сказано «экран».
+                byte[]? screen = null;
+                if (raw.Contains("экран", StringComparison.OrdinalIgnoreCase))
+                {
+                    screen = ScreenShot.CaptureJpeg();
+                    Log.Info("Снимок экрана отправляется в NVIDIA");
+                }
+                var answer = await _ai.AskAsync(raw, screen);
                 if (answer is not null)
                 {
                     LastResult = answer;

@@ -15,14 +15,16 @@ namespace Jarvis.App.Services;
 public sealed class AiChat
 {
     public const string DefaultModel = "z-ai/glm-5.3-flash";
+    public const string DefaultVisionModel = "nvidia/nemotron-3.5-super-vl-120b-a12b";
     private const string Endpoint = "https://integrate.api.nvidia.com/v1/chat/completions";
     private const string SystemPrompt =
         "Ты голосовой помощник Джарвис. Отвечай по-русски, коротко, одним-тремя предложениями, " +
         "обычным текстом без разметки, списков и эмодзи: ответ будет прочитан вслух. Если не знаешь, так и скажи.";
 
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(30) };
+    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(60) };
     private readonly string _keyFile;
     private readonly string _modelFile;
+    private readonly string _visionModelFile;
     private CancellationTokenSource? _current;
 
     // Память разговора: только в оперативной памяти, забывается после паузы или перезапуска.
@@ -35,6 +37,7 @@ public sealed class AiChat
     {
         _keyFile = Path.Combine(dataDir, "nvidia-key.txt");
         _modelFile = Path.Combine(dataDir, "nvidia-model.txt");
+        _visionModelFile = Path.Combine(dataDir, "nvidia-vision-model.txt");
     }
 
     public bool IsConfigured => ReadLine(_keyFile) is not null;
@@ -43,10 +46,12 @@ public sealed class AiChat
     public void Cancel() => _current?.Cancel();
 
     /// <summary>Возвращает ответ; null — запрос отменён. Ошибки — исключением с понятным текстом.</summary>
-    public async Task<string?> AskAsync(string question)
+    public async Task<string?> AskAsync(string question, byte[]? screenJpeg = null)
     {
         var key = ReadLine(_keyFile) ?? throw new InvalidOperationException("Нет ключа NVIDIA");
-        var model = ReadLine(_modelFile) ?? DefaultModel;
+        var model = screenJpeg is null
+            ? ReadLine(_modelFile) ?? DefaultModel
+            : ReadLine(_visionModelFile) ?? DefaultVisionModel;
         _current?.Cancel();
         var cts = _current = new CancellationTokenSource();
         if (DateTime.UtcNow - _lastAnswer > ForgetAfter) _history.Clear();
@@ -56,7 +61,13 @@ public sealed class AiChat
             messages.Add(new { role = "user", content = turn.Question });
             messages.Add(new { role = "assistant", content = turn.Answer });
         }
-        messages.Add(new { role = "user", content = question });
+        // Картинка уходит только с этим вопросом; в памяти разговора остаётся один текст.
+        object content = screenJpeg is null ? question : new object[]
+        {
+            new { type = "text", text = "На картинке мой экран. Ответь по-русски. " + question },
+            new { type = "image_url", image_url = new { url = "data:image/jpeg;base64," + Convert.ToBase64String(screenJpeg) } },
+        };
+        messages.Add(new { role = "user", content });
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint);
@@ -90,7 +101,7 @@ public sealed class AiChat
         catch (OperationCanceledException)
         {
             if (cts.IsCancellationRequested) return null;
-            throw new InvalidOperationException("NVIDIA API не ответил за 30 секунд");
+            throw new InvalidOperationException("NVIDIA API не ответил за 60 секунд");
         }
     }
 
