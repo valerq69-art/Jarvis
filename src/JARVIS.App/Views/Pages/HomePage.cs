@@ -23,6 +23,9 @@ public sealed class HomePage : UserControl, IPage
     public HomePage(JarvisController c)
     {
         _c = c;
+        // Длинные ответы переносятся на новые строки.
+        _result.TextWrapping = TextWrapping.Wrap;
+        _result.MaxWidth = 620;
         var input = K.Box("", width: 520);
         input.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Enter) Run(input); };
         _pause = K.Btn("Пауза", () => { _c.TogglePause(); Refresh(); }, tip: "Приостановить/продолжить выполнение шаблона");
