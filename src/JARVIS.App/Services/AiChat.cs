@@ -25,6 +25,7 @@ public sealed class AiChat
     private readonly string _keyFile;
     private readonly string _modelFile;
     private readonly string _visionModelFile;
+    private readonly string _styleFile;
     private CancellationTokenSource? _current;
 
     // Память разговора: только в оперативной памяти, забывается после паузы или перезапуска.
@@ -38,6 +39,7 @@ public sealed class AiChat
         _keyFile = Path.Combine(dataDir, "nvidia-key.txt");
         _modelFile = Path.Combine(dataDir, "nvidia-model.txt");
         _visionModelFile = Path.Combine(dataDir, "nvidia-vision-model.txt");
+        _styleFile = Path.Combine(dataDir, "nvidia-style.txt");
     }
 
     /// <summary>Ждёт ли нейросеть продолжения разговора после последнего ответа.</summary>
@@ -62,6 +64,8 @@ public sealed class AiChat
             ? SystemPrompt + " Эта фраза сказана без твоего имени. Если это не вопрос и не просьба к тебе " +
               "(обрывок речи, телевизор, разговор с другим человеком), ответь ровно одним словом: ПРОПУСК."
             : SystemPrompt;
+        // Характер помощника (необязательно): свой текст в nvidia-style.txt, читается при каждом вопросе.
+        if (ReadLine(_styleFile) is { } style) system += " " + style;
         system += " В самом конце ответа поставь метку [ДАЛЬШЕ], если собеседник, скорее всего, продолжит разговор " +
                   "(ты задал вопрос или объяснил то, о чём захочется спросить ещё), или [КОНЕЦ], если ответ законченный " +
                   "(короткий факт, время, благодарность, прощание).";
