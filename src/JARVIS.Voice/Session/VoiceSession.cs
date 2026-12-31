@@ -15,6 +15,8 @@ public sealed class VoiceSessionOptions
     public List<string> WakePhrases { get; set; } = ["джарвис", "окей джарвис", "эй джарвис"];
     public string StopWord { get; set; } = "жёпа";
     public int CommandWindowSeconds { get; set; } = 6;
+    /// <summary>Сколько секунд после ответа можно говорить без имени (0 — режим разговора выключен).</summary>
+    public int DialogSeconds { get; set; }
     public double VadThresholdDb { get; set; } = -42;
     public int EndSilenceMs { get; set; } = 800;
 }
@@ -36,6 +38,11 @@ public sealed class VoiceSession : IDisposable
     private CancellationTokenSource? _cts;
     private Task? _worker;
     private DateTime _windowUntil = DateTime.MinValue;
+    private DateTime _dialogUntil = DateTime.MinValue;
+    private static readonly HashSet<string> ClosingPhrases = new[]
+    {
+        "спасибо", "спасибо все", "хватит", "все", "все спасибо", "пока", "отбой", "до свидания", "замолчи", "не слушай",
+    }.Select(TextNormalizer.Normalize).ToHashSet(StringComparer.Ordinal);
     private VoiceState _state = VoiceState.Off;
     private readonly Action<short[], int> _onSamples;
     private readonly Action<string> _onError;
@@ -47,7 +54,12 @@ public sealed class VoiceSession : IDisposable
         Options = options;
         _log = log ?? NullLog.Instance;
         _now = now ?? (() => DateTime.UtcNow);
-        _onSamples = (buf, n) => { if (!Muted) _vad.Process(buf, n); };
+        _onSamples = (buf, n) =>
+        {
+            // Пока JARVIS говорит, время разговора не расходуется.
+            if (InDialog && IsSpeaking?.Invoke() == true) KeepDialog();
+            if (!Muted) _vad.Process(buf, n);
+        };
         _onError = msg => { _log.Error($"Микрофон: {msg}"); SetState(VoiceState.Error); ErrorOccurred?.Invoke(msg); };
         _audio.SamplesAvailable += _onSamples;
         _audio.Error += _onError;
@@ -64,6 +76,10 @@ public sealed class VoiceSession : IDisposable
     public bool Muted { get; set; }
     /// <summary>Ожидается ответ без фразы активации (подтверждение, «да/нет»).</summary>
     public bool ExpectingReply { get; set; }
+    /// <summary>Идёт разговор: фразы принимаются без имени.</summary>
+    public bool InDialog => Options.DialogSeconds > 0 && _now() <= _dialogUntil;
+    /// <summary>Последняя команда сказана без имени (могла быть обращена не к JARVIS).</summary>
+    public bool LastWasFollowUp { get; private set; }
     /// <summary>Пока JARVIS говорит, принимается только слово-стоп (защита от эха).</summary>
     public Func<bool>? IsSpeaking { get; set; }
 
@@ -74,6 +90,7 @@ public sealed class VoiceSession : IDisposable
     public event Action<string>? CommandHeard;
     public event Action<string>? StopWordHeard;
     public event Action? EnableRequested;
+    public event Action? DialogEnded;
     public event Action<string>? Ignored;
     public event Action<string>? ErrorOccurred;
 
@@ -107,6 +124,7 @@ public sealed class VoiceSession : IDisposable
     {
         SoftDisabled = disabled;
         _windowUntil = DateTime.MinValue;
+        _dialogUntil = DateTime.MinValue;
         if (_state != VoiceState.Off) SetState(disabled ? VoiceState.SoftDisabled : VoiceState.Idle);
     }
 
@@ -115,6 +133,31 @@ public sealed class VoiceSession : IDisposable
     {
         _windowUntil = _now().AddSeconds(Options.CommandWindowSeconds);
         SetState(VoiceState.Listening);
+    }
+
+    /// <summary>Заканчивает разговор: дальше снова нужно имя.</summary>
+    public void EndDialog() => _dialogUntil = DateTime.MinValue;
+
+    /// <summary>Открывает или продлевает разговор (когда после ответа ждём продолжения).</summary>
+    public void KeepDialog()
+    {
+        if (Options.DialogSeconds > 0) _dialogUntil = _now().AddSeconds(Options.DialogSeconds);
+    }
+
+    /// <summary>Имя с ошибкой распознавания: «жарвис», «джервиз» и т. п. (до двух букв).</summary>
+    private bool TryStripSimilar(string n, out string rest)
+    {
+        var words = TextNormalizer.Words(n);
+        var start = words.Length > 1 && words[0] is "окей" or "эй" or "ок" ? 1 : 0;
+        foreach (var phrase in Options.WakePhrases.Select(TextNormalizer.Normalize))
+        {
+            if (phrase.Contains(' ') || phrase.Length < 6 || words.Length <= start) continue;
+            if (GigaAmEngine.Levenshtein(words[start], phrase) > 2) continue;
+            rest = string.Join(' ', words.Skip(start + 1));
+            return true;
+        }
+        rest = n;
+        return false;
     }
 
     private async Task WorkerAsync(CancellationToken ct)
@@ -147,17 +190,27 @@ public sealed class VoiceSession : IDisposable
         if (WakePhraseDetector.ContainsStopWord(n, Options.StopWord))
         {
             _windowUntil = DateTime.MinValue;
+            _dialogUntil = DateTime.MinValue;
             SetState(IdleState());
             StopWordHeard?.Invoke(n);
             return;
         }
         if (IsSpeaking?.Invoke() == true) { Ignored?.Invoke(n); return; }
 
-        var hasWake = WakePhraseDetector.TryStrip(n, Options.WakePhrases, out var rest);
+        var hasWake = WakePhraseDetector.TryStrip(n, Options.WakePhrases, out var rest)
+            || TryStripSimilar(n, out rest);
         if (SoftDisabled)
         {
             if (hasWake && IsEnableCommand(rest)) { EnableRequested?.Invoke(); return; }
             Ignored?.Invoke(n);
+            return;
+        }
+        if (!ExpectingReply && (InDialog || hasWake) && Options.DialogSeconds > 0 && ClosingPhrases.Contains(rest))
+        {
+            _windowUntil = DateTime.MinValue;
+            _dialogUntil = DateTime.MinValue;
+            SetState(IdleState());
+            DialogEnded?.Invoke();
             return;
         }
         if (hasWake)
@@ -168,19 +221,26 @@ public sealed class VoiceSession : IDisposable
                 WakeHeard?.Invoke();
                 return;
             }
-            Dispatch(rest);
+            Dispatch(rest, followUp: false);
             return;
         }
         if (ExpectingReply || _now() <= _windowUntil)
         {
-            Dispatch(n);
+            Dispatch(n, followUp: false);
+            return;
+        }
+        // Без имени разговор не продлеваем: это делает только настоящий ответ (KeepDialog).
+        if (InDialog)
+        {
+            Dispatch(n, followUp: true);
             return;
         }
         Ignored?.Invoke(n);
     }
 
-    private void Dispatch(string command)
+    private void Dispatch(string command, bool followUp)
     {
+        LastWasFollowUp = followUp;
         _windowUntil = DateTime.MinValue;
         SetState(IdleState());
         CommandHeard?.Invoke(command);
