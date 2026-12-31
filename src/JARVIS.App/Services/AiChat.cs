@@ -40,13 +40,16 @@ public sealed class AiChat
         _visionModelFile = Path.Combine(dataDir, "nvidia-vision-model.txt");
     }
 
+    /// <summary>Ждёт ли нейросеть продолжения разговора после последнего ответа.</summary>
+    public bool ExpectsMore { get; private set; }
+
     public bool IsConfigured => ReadLine(_keyFile) is not null;
 
     /// <summary>Прерывает текущий запрос (слово-стоп).</summary>
     public void Cancel() => _current?.Cancel();
 
-    /// <summary>Возвращает ответ; null — запрос отменён. Ошибки — исключением с понятным текстом.</summary>
-    public async Task<string?> AskAsync(string question, byte[]? screenJpeg = null)
+    /// <summary>Возвращает ответ; null — запрос отменён или фраза без имени обращена не к JARVIS. Ошибки — исключением с понятным текстом.</summary>
+    public async Task<string?> AskAsync(string question, byte[]? screenJpeg = null, bool followUp = false)
     {
         var key = ReadLine(_keyFile) ?? throw new InvalidOperationException("Нет ключа NVIDIA");
         var model = screenJpeg is null
@@ -55,7 +58,14 @@ public sealed class AiChat
         _current?.Cancel();
         var cts = _current = new CancellationTokenSource();
         if (DateTime.UtcNow - _lastAnswer > ForgetAfter) _history.Clear();
-        var messages = new List<object> { new { role = "system", content = SystemPrompt } };
+        var system = followUp
+            ? SystemPrompt + " Эта фраза сказана без твоего имени. Если это не вопрос и не просьба к тебе " +
+              "(обрывок речи, телевизор, разговор с другим человеком), ответь ровно одним словом: ПРОПУСК."
+            : SystemPrompt;
+        system += " В самом конце ответа поставь метку [ДАЛЬШЕ], если собеседник, скорее всего, продолжит разговор " +
+                  "(ты задал вопрос или объяснил то, о чём захочется спросить ещё), или [КОНЕЦ], если ответ законченный " +
+                  "(короткий факт, время, благодарность, прощание).";
+        var messages = new List<object> { new { role = "system", content = system } };
         foreach (var turn in _history)
         {
             messages.Add(new { role = "user", content = turn.Question });
@@ -90,12 +100,16 @@ public sealed class AiChat
             var message = doc.RootElement.GetProperty("choices")[0].GetProperty("message");
             var text = message.TryGetProperty("content", out var c) ? c.GetString() ?? "" : "";
             text = Regex.Replace(text, "<think>.*?</think>", "", RegexOptions.Singleline);
+            var expectsMore = text.Contains("[ДАЛЬШЕ]", StringComparison.OrdinalIgnoreCase);
+            text = Regex.Replace(text, @"\[\s*(ДАЛЬШЕ|КОНЕЦ)\s*\]", "", RegexOptions.IgnoreCase);
             text = Regex.Replace(text, "[*#`_]", "").Trim();
             if (text.Length == 0) throw new InvalidOperationException("NVIDIA API: пустой ответ");
             if (cts.IsCancellationRequested) return null;
+            if (followUp && text.StartsWith("ПРОПУСК", StringComparison.OrdinalIgnoreCase)) return null;
             _history.Add((question, text));
             if (_history.Count > MaxTurns) _history.RemoveAt(0);
             _lastAnswer = DateTime.UtcNow;
+            ExpectsMore = expectsMore || text.EndsWith('?');
             return text;
         }
         catch (OperationCanceledException)

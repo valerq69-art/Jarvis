@@ -241,7 +241,8 @@ public sealed partial class JarvisController : IDisposable
             if (Settings.Current.BeepOnListen) Earcons.ListenStart();
             Message?.Invoke("Слушаю…", NotifyLevel.Info);
         };
-        session.CommandHeard += text => _ = HandleCommandTextAsync(text, fromVoice: true);
+        session.CommandHeard += text => _ = HandleCommandTextAsync(text, fromVoice: true, followUp: session.LastWasFollowUp);
+        session.DialogEnded += () => { _ai?.Cancel(); Message?.Invoke("Молчу. Позовите, если что.", NotifyLevel.Info); };
         session.StopWordHeard += _ => OnStopWord();
         session.EnableRequested += () => SetDisabled(false);
         session.ErrorOccurred += msg => { _error = true; _voiceStatus = msg; RecomputeState(); Notify(msg, NotifyLevel.Error); };
@@ -272,6 +273,7 @@ public sealed partial class JarvisController : IDisposable
         WakePhrases = s.WakePhrases,
         StopWord = s.StopWord,
         CommandWindowSeconds = s.CommandWindowSeconds,
+        DialogSeconds = 20,
         VadThresholdDb = s.VadThresholdDb,
         EndSilenceMs = s.EndOfSpeechTimeoutMs,
     };
@@ -315,7 +317,7 @@ public sealed partial class JarvisController : IDisposable
     private AiChat? _ai;
 
     /// <summary>Единая точка входа для голосовых и текстовых команд (фраза активации уже снята).</summary>
-    public async Task HandleCommandTextAsync(string text, bool fromVoice)
+    public async Task HandleCommandTextAsync(string text, bool fromVoice, bool followUp = false)
     {
         var raw = text.Trim();
         if (!fromVoice && WakePhraseDetector.TryStrip(raw, Settings.Current.WakePhrases, out var rest)) raw = rest;
@@ -342,11 +344,29 @@ public sealed partial class JarvisController : IDisposable
             }
             if (Ui.AwaitingChoice && cmd.Intent is CommandIntent.Deny or CommandIntent.Stop) { Ui.AnswerChoice(null); return; }
 
+            var unknown = cmd is { Intent: CommandIntent.Unknown or CommandIntent.Empty, Target: null }
+                && !Builder.IsActive && !Ui.AwaitingConfirmation && !Ui.AwaitingChoice && !Ui.AwaitingPoint;
+            // Без имени отдельные слова — чаще всего шум: пропускаем, кроме коротких уточнений.
+            var clarification = followUp && raw is "почему" or "зачем" or "подробнее" or "продолжай" or "когда" or "где" or "кто" or "как";
+            if (followUp && unknown && !raw.Contains(' ') && !clarification) return;
+            // Без имени команды не выполняются (это может быть видео или чужая речь), кроме «стоп».
+            if (followUp && !unknown && !Builder.IsActive && cmd.Intent != CommandIntent.Stop)
+            {
+                Message?.Invoke("Для команды назовите меня по имени.", NotifyLevel.Info);
+                return;
+            }
+
             // Не команда вообще (а не «не знаю программу») — отвечает нейросеть, если задан ключ.
             if (cmd is { Intent: CommandIntent.Unknown, Target: null } && !Builder.IsActive
                 && !Ui.AwaitingConfirmation && !Ui.AwaitingChoice && !Ui.AwaitingPoint
-                && raw.Contains(' ') && (_ai ??= new AiChat(Paths.Root)).IsConfigured)
+                && (raw.Contains(' ') || clarification) && (_ai ??= new AiChat(Paths.Root)).IsConfigured)
             {
+                // Фоновый разговор не должен отправить снимок экрана: для этого нужно имя.
+                if (followUp && raw.Contains("экран", StringComparison.OrdinalIgnoreCase))
+                {
+                    Message?.Invoke("Про экран спросите, назвав меня по имени.", NotifyLevel.Info);
+                    return;
+                }
                 Message?.Invoke("Думаю…", NotifyLevel.Info);
                 // Снимок экрана — только если в вопросе прямо сказано «экран».
                 byte[]? screen = null;
@@ -355,9 +375,12 @@ public sealed partial class JarvisController : IDisposable
                     screen = ScreenShot.CaptureJpeg();
                     Log.Info("Снимок экрана отправляется в NVIDIA");
                 }
-                var answer = await _ai.AskAsync(raw, screen);
+                var answer = await _ai.AskAsync(raw, screen, followUp);
                 if (answer is not null)
                 {
+                    // Ждать ли продолжения без имени, решает нейросеть.
+                    if (_ai.ExpectsMore) Voice?.KeepDialog();
+                    else Voice?.EndDialog();
                     LastResult = answer;
                     Log.Info($"Ответ: «{answer}»");
                     Reply(answer, NotifyLevel.Info, speech: answer);
@@ -365,6 +388,8 @@ public sealed partial class JarvisController : IDisposable
                 return;
             }
 
+            // Без имени на непонятное молчим, а не переспрашиваем.
+            if (followUp && unknown) return;
             await ExecuteRouteAsync(Router.Route(cmd, raw), cmd, raw);
         }
         catch (Exception ex)
