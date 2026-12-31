@@ -25,6 +25,12 @@ public sealed class AiChat
     private readonly string _modelFile;
     private CancellationTokenSource? _current;
 
+    // Память разговора: только в оперативной памяти, забывается после паузы или перезапуска.
+    private const int MaxTurns = 6;
+    private static readonly TimeSpan ForgetAfter = TimeSpan.FromMinutes(10);
+    private readonly List<(string Question, string Answer)> _history = new();
+    private DateTime _lastAnswer;
+
     public AiChat(string dataDir)
     {
         _keyFile = Path.Combine(dataDir, "nvidia-key.txt");
@@ -43,6 +49,14 @@ public sealed class AiChat
         var model = ReadLine(_modelFile) ?? DefaultModel;
         _current?.Cancel();
         var cts = _current = new CancellationTokenSource();
+        if (DateTime.UtcNow - _lastAnswer > ForgetAfter) _history.Clear();
+        var messages = new List<object> { new { role = "system", content = SystemPrompt } };
+        foreach (var turn in _history)
+        {
+            messages.Add(new { role = "user", content = turn.Question });
+            messages.Add(new { role = "assistant", content = turn.Answer });
+        }
+        messages.Add(new { role = "user", content = question });
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint);
@@ -52,11 +66,7 @@ public sealed class AiChat
                 model,
                 max_tokens = 1024,
                 temperature = 0.5,
-                messages = new[]
-                {
-                    new { role = "system", content = SystemPrompt },
-                    new { role = "user", content = question },
-                },
+                messages,
             });
             using var response = await _http.SendAsync(request, cts.Token);
             if (!response.IsSuccessStatusCode)
@@ -67,7 +77,11 @@ public sealed class AiChat
             text = Regex.Replace(text, "<think>.*?</think>", "", RegexOptions.Singleline);
             text = Regex.Replace(text, "[*#`_]", "").Trim();
             if (text.Length == 0) throw new InvalidOperationException("NVIDIA API: пустой ответ");
-            return cts.IsCancellationRequested ? null : text;
+            if (cts.IsCancellationRequested) return null;
+            _history.Add((question, text));
+            if (_history.Count > MaxTurns) _history.RemoveAt(0);
+            _lastAnswer = DateTime.UtcNow;
+            return text;
         }
         catch (OperationCanceledException)
         {

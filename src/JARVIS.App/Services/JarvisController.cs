@@ -349,7 +349,12 @@ public sealed partial class JarvisController : IDisposable
             {
                 Message?.Invoke("Думаю…", NotifyLevel.Info);
                 var answer = await _ai.AskAsync(raw);
-                if (answer is not null) Reply(answer, NotifyLevel.Info, speech: answer);
+                if (answer is not null)
+                {
+                    LastResult = answer;
+                    Log.Info($"Ответ: «{answer}»");
+                    Reply(answer, NotifyLevel.Info, speech: answer);
+                }
                 return;
             }
 
