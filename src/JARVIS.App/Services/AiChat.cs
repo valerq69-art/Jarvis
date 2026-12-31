@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -64,6 +65,8 @@ public sealed class AiChat
             ? SystemPrompt + " Эта фраза сказана без твоего имени. Если это не вопрос и не просьба к тебе " +
               "(обрывок речи, телевизор, разговор с другим человеком), ответь ровно одним словом: ПРОПУСК."
             : SystemPrompt;
+        // Нейросеть не знает «сегодня»: берём дату и время с часов компьютера.
+        system += " Сейчас " + DateTime.Now.ToString("dddd, d MMMM yyyy 'года', HH:mm", CultureInfo.GetCultureInfo("ru-RU")) + ".";
         // Характер помощника (необязательно): свой текст в nvidia-style.txt, читается при каждом вопросе.
         if (ReadLine(_styleFile) is { } style) system += " " + style;
         system += " В самом конце ответа поставь метку [ДАЛЬШЕ], если собеседник, скорее всего, продолжит разговор " +
