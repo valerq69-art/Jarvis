@@ -368,6 +368,14 @@ public sealed partial class JarvisController : IDisposable
                 return;
             }
 
+            if (unknown && QuickCommands.BareSearch(raw) is { } query)
+            {
+                if (followUp) Message?.Invoke("Для команды назовите меня по имени.", NotifyLevel.Info);
+                else if (query.Length == 0) Reply("Что найти? Скажите «найди» и запрос.", NotifyLevel.Info, speech: "Что найти?");
+                else RunQuick(new(QuickCommands.Kind.Search, query));
+                return;
+            }
+
             // Не команда вообще (а не «не знаю программу») — отвечает нейросеть, если задан ключ.
             if (cmd is { Intent: CommandIntent.Unknown, Target: null } && !Builder.IsActive
                 && !Ui.AwaitingConfirmation && !Ui.AwaitingChoice && !Ui.AwaitingPoint

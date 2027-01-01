@@ -15,6 +15,16 @@ public static class QuickCommands
     private static string Normalize(string s) =>
         Regex.Replace(Regex.Replace(s.ToLowerInvariant().Replace('ё', 'е'), @"[!?,«»""]|\.(?=\s|$)", " "), @"\s+", " ").Trim();
 
+    /// <summary>
+    /// «Найди …» без уточнения. Проверяется только для фраз, которые не оказались командой программы,
+    /// а вопросы про экран остаются нейросети. Пустая строка — не сказано, что искать.
+    /// </summary>
+    public static string? BareSearch(string raw)
+    {
+        var m = Regex.Match(Normalize(raw), @"^(?:найди|поищи)(?:\s+(.+))?$");
+        return m.Success && !m.Groups[1].Value.Contains("экран") ? m.Groups[1].Value : null;
+    }
+
     public static Command Parse(string raw)
     {
         var s = Normalize(raw);
