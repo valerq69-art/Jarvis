@@ -346,6 +346,11 @@ public sealed partial class JarvisController : IDisposable
             if (Ui.AwaitingChoice && cmd.Intent is CommandIntent.Deny or CommandIntent.Stop) { Ui.AnswerChoice(null); return; }
 
             var quick = QuickCommands.Parse(raw);
+            // С ключом поиска «найди …» отвечает голосом; браузер открывают «загугли» и «погугли».
+            var ai = _ai ??= new AiChat(Paths.Root);
+            var answerSearch = ai.IsConfigured && ai.HasSearch
+                && System.Text.RegularExpressions.Regex.IsMatch(raw.TrimStart(), "^(?:найди|поищи) ", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (answerSearch && quick.Kind == QuickCommands.Kind.Search) quick = new(QuickCommands.Kind.None);
             if (quick.Kind != QuickCommands.Kind.None && !Builder.IsActive && !Ui.AwaitingConfirmation
                 && !Ui.AwaitingChoice && !Ui.AwaitingPoint)
             {
@@ -368,7 +373,7 @@ public sealed partial class JarvisController : IDisposable
                 return;
             }
 
-            if (unknown && QuickCommands.BareSearch(raw) is { } query)
+            if (unknown && !answerSearch && QuickCommands.BareSearch(raw) is { } query)
             {
                 if (followUp) Message?.Invoke("Для команды назовите меня по имени.", NotifyLevel.Info);
                 else if (query.Length == 0) Reply("Что найти? Скажите «найди» и запрос.", NotifyLevel.Info, speech: "Что найти?");
