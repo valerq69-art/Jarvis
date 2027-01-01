@@ -10,7 +10,8 @@ public sealed class EnergyVad
     private const int FrameMs = 20;
     private const int StartFrames = 3;   // 60 мс речи подряд для старта
     private const int PrerollFrames = 15; // 300 мс до начала речи
-    private const int MinSpeechMs = 250;
+    // Короткое имя («Кин») звучит меньше четверти секунды; щелчки (~100 мс) по-прежнему отсеиваются.
+    private const int MinSpeechMs = 140;
 
     private readonly Queue<short[]> _preroll = new();
     private readonly List<short> _utterance = new(16000 * 4);

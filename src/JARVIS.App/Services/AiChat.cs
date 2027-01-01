@@ -16,13 +16,18 @@ namespace Jarvis.App.Services;
 public sealed class AiChat
 {
     public const string DefaultModel = "z-ai/glm-5.3-flash";
-    public const string DefaultVisionModel = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+    public const string SolveModel = "nvidia/nemotron-3-ultra-550b-a55b";
     private const string Endpoint = "https://integrate.api.nvidia.com/v1/chat/completions";
+    private const string SolvePrompt =
+        "Ты помощник. Реши задачу по-русски, по шагам: что дано, ход решения с вычислениями и проверка. " +
+        "Пиши обычным текстом без разметки и LaTeX, формулы обычными символами. Если условие распознано с ошибками " +
+        "или чего-то не хватает, прямо скажи об этом и не выдумывай. Последней строкой напиши: Ответ: …";
+
     private const string SystemPrompt =
         "Ты голосовой помощник Джарвис. Отвечай по-русски, коротко, одним-тремя предложениями, " +
         "обычным текстом без разметки, списков и эмодзи: ответ будет прочитан вслух. Если не знаешь, так и скажи.";
 
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(60) };
+    private readonly HttpClient _http = new() { Timeout = Timeout.InfiniteTimeSpan };
     private readonly string _keyFile;
     private readonly string _modelFile;
     private readonly string _visionModelFile;
@@ -47,6 +52,16 @@ public sealed class AiChat
     public bool ExpectsMore { get; private set; }
 
     public bool IsConfigured => ReadLine(_keyFile) is not null;
+    public bool HasVisionModel => ReadLine(_visionModelFile) is not null;
+
+    /// <summary>Что произнести вслух (при решении задачи — только ответ).</summary>
+    public string? Spoken { get; private set; }
+
+    public void Forget() => _history.Clear();
+
+    /// <summary>Просьба решить по шагам: смотрим только на слова пользователя, а не на текст с картинки.</summary>
+    public static bool WantsSolution(string question) =>
+        Regex.IsMatch(question.Split('\n')[0], "реши|по шагам|пошагово", RegexOptions.IgnoreCase);
 
     /// <summary>Прерывает текущий запрос (слово-стоп).</summary>
     public void Cancel() => _current?.Cancel();
@@ -54,10 +69,23 @@ public sealed class AiChat
     /// <summary>Возвращает ответ; null — запрос отменён или фраза без имени обращена не к JARVIS. Ошибки — исключением с понятным текстом.</summary>
     public async Task<string?> AskAsync(string question, byte[]? screenJpeg = null, bool followUp = false)
     {
+        var solve = screenJpeg is null && !followUp && WantsSolution(question);
+        if (!solve) return await SendAsync(question, screenJpeg, followUp, false, null);
+        try { return await SendAsync(question, null, false, true, SolveModel); }
+        catch (InvalidOperationException)
+        {
+            // Большая модель бывает занята — тогда решает обычная.
+            var answer = await SendAsync(question, null, false, true, null);
+            return answer is null ? null : answer + "\n(Большая модель не ответила, решала обычная: проверьте внимательнее.)";
+        }
+    }
+
+    private async Task<string?> SendAsync(string question, byte[]? screenJpeg, bool followUp, bool solve, string? forced)
+    {
         var key = ReadLine(_keyFile) ?? throw new InvalidOperationException("Нет ключа NVIDIA");
-        var model = screenJpeg is null
+        var model = forced ?? (screenJpeg is null
             ? ReadLine(_modelFile) ?? DefaultModel
-            : ReadLine(_visionModelFile) ?? DefaultVisionModel;
+            : ReadLine(_visionModelFile) ?? throw new InvalidOperationException("Не задана модель для картинок"));
         _current?.Cancel();
         var cts = _current = new CancellationTokenSource();
         if (DateTime.UtcNow - _lastAnswer > ForgetAfter) _history.Clear();
@@ -72,6 +100,7 @@ public sealed class AiChat
         system += " В самом конце ответа поставь метку [ДАЛЬШЕ], если собеседник, скорее всего, продолжит разговор " +
                   "(ты задал вопрос или объяснил то, о чём захочется спросить ещё), или [КОНЕЦ], если ответ законченный " +
                   "(короткий факт, время, благодарность, прощание).";
+        if (solve) system = SolvePrompt;
         var messages = new List<object> { new { role = "system", content = system } };
         foreach (var turn in _history)
         {
@@ -85,6 +114,9 @@ public sealed class AiChat
             new { type = "image_url", image_url = new { url = "data:image/jpeg;base64," + Convert.ToBase64String(screenJpeg) } },
         };
         messages.Add(new { role = "user", content });
+        var seconds = solve ? 180 : 60;
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, timeout.Token);
         try
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint);
@@ -92,37 +124,42 @@ public sealed class AiChat
             var body = new Dictionary<string, object>
             {
                 ["model"] = model,
-                ["max_tokens"] = 4096,
-                ["temperature"] = 0.5,
+                ["max_tokens"] = solve ? 8192 : 4096,
+                ["temperature"] = solve ? 0.2 : 0.5,
                 ["messages"] = messages,
             };
             // Nemotron по умолчанию долго «рассуждает» и может не дойти до самого ответа.
             if (model.Contains("nemotron", StringComparison.OrdinalIgnoreCase))
-                body["chat_template_kwargs"] = new { enable_thinking = false };
+                body["chat_template_kwargs"] = new { enable_thinking = solve };
             request.Content = JsonContent.Create(body);
-            using var response = await _http.SendAsync(request, cts.Token);
+            using var response = await _http.SendAsync(request, linked.Token);
             if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException($"NVIDIA API: ошибка {(int)response.StatusCode} (модель {model})");
-            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cts.Token));
+                throw new InvalidOperationException($"NVIDIA API: ошибка {(int)response.StatusCode} (модель {model})" +
+                    ((int)response.StatusCode == 451 ? ". Включите VPN" : ""));
+            using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(linked.Token));
             var message = doc.RootElement.GetProperty("choices")[0].GetProperty("message");
             var text = message.TryGetProperty("content", out var c) ? c.GetString() ?? "" : "";
             text = Regex.Replace(text, "<think>.*?</think>", "", RegexOptions.Singleline);
             var expectsMore = text.Contains("[ДАЛЬШЕ]", StringComparison.OrdinalIgnoreCase);
             text = Regex.Replace(text, @"\[\s*(ДАЛЬШЕ|КОНЕЦ)\s*\]", "", RegexOptions.IgnoreCase);
-            text = Regex.Replace(text, "[*#`_]", "").Trim();
+            text = solve
+                ? Regex.Replace(text.Replace("**", ""), "(?m)^#+ *|`", "").Trim()
+                : Regex.Replace(text, "[*#`_]", "").Trim();
             if (text.Length == 0) throw new InvalidOperationException("NVIDIA API: пустой ответ");
             if (cts.IsCancellationRequested) return null;
             if (followUp && text.StartsWith("ПРОПУСК", StringComparison.OrdinalIgnoreCase)) return null;
             _history.Add((question, text));
             if (_history.Count > MaxTurns) _history.RemoveAt(0);
             _lastAnswer = DateTime.UtcNow;
-            ExpectsMore = expectsMore || text.EndsWith('?');
+            ExpectsMore = !solve && (expectsMore || text.EndsWith('?'));
+            var at = solve ? text.LastIndexOf("Ответ:", StringComparison.Ordinal) : -1;
+            Spoken = !solve ? text : at >= 0 ? text[at..] : "Решение на экране.";
             return text;
         }
         catch (OperationCanceledException)
         {
             if (cts.IsCancellationRequested) return null;
-            throw new InvalidOperationException("NVIDIA API не ответил за 60 секунд");
+            throw new InvalidOperationException($"NVIDIA API не ответил за {seconds} секунд");
         }
     }
 

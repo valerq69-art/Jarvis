@@ -149,6 +149,14 @@ public sealed class VoiceSession : IDisposable
     {
         var words = TextNormalizer.Words(n);
         var start = words.Length > 1 && words[0] is "окей" or "эй" or "ок" ? 1 : 0;
+        // Короткое имя по расстоянию сравнивать нельзя (совпадёт что угодно) — только известные ослышки.
+        if (words.Length > start && Options.WakePhrases.Select(TextNormalizer.Normalize).Contains("кин")
+            && (words[start] is "ким" or "кинь" or "кинн" or "киин" or "кен" or "кын"
+                || words.Length == start + 1 && words[start] is "кино" or "кит" or "тин"))
+        {
+            rest = string.Join(' ', words.Skip(start + 1));
+            return true;
+        }
         foreach (var phrase in Options.WakePhrases.Select(TextNormalizer.Normalize))
         {
             if (phrase.Contains(' ') || phrase.Length < 6 || words.Length <= start) continue;

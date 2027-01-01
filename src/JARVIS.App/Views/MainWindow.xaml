@@ -19,7 +19,7 @@
           </StackPanel>
         </StackPanel>
         <TextBlock DockPanel.Dock="Bottom" Margin="18,8,18,14" Style="{StaticResource Hint}"
-                   Text="Без нейросетей и облака. Данные — только на этом компьютере." />
+                   Text="Команды выполняются на компьютере. Вопросы уходят в NVIDIA, если задан ключ." />
         <ListBox x:Name="Nav" Background="Transparent" BorderThickness="0" Margin="8,0" SelectionChanged="Nav_SelectionChanged">
           <ListBox.ItemContainerStyle>
             <Style TargetType="ListBoxItem">

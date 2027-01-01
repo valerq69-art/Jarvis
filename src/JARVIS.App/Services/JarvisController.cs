@@ -80,6 +80,7 @@ public sealed partial class JarvisController : IDisposable
         Log.DebugEnabled = Settings.Current.DebugMode;
         Log.DebugFileDirectory = Paths.LogsDir;
         if (Settings.LastLoadMessage is { } sm) Log.Warn(sm);
+        InitChat();
 
         Catalog = new AppCatalog(Paths.AppsFile, Paths.CorruptDir);
         if (Catalog.Load() is { } cm) Log.Warn(cm);
@@ -344,6 +345,17 @@ public sealed partial class JarvisController : IDisposable
             }
             if (Ui.AwaitingChoice && cmd.Intent is CommandIntent.Deny or CommandIntent.Stop) { Ui.AnswerChoice(null); return; }
 
+            var quick = QuickCommands.Parse(raw);
+            if (quick.Kind != QuickCommands.Kind.None && !Builder.IsActive && !Ui.AwaitingConfirmation
+                && !Ui.AwaitingChoice && !Ui.AwaitingPoint)
+            {
+                // Без имени выполняем только безобидное: время и дату.
+                if (followUp && quick.Kind is not (QuickCommands.Kind.Time or QuickCommands.Kind.Date))
+                    Message?.Invoke("Для команды назовите меня по имени.", NotifyLevel.Info);
+                else RunQuick(quick);
+                return;
+            }
+
             var unknown = cmd is { Intent: CommandIntent.Unknown or CommandIntent.Empty, Target: null }
                 && !Builder.IsActive && !Ui.AwaitingConfirmation && !Ui.AwaitingChoice && !Ui.AwaitingPoint;
             // Без имени отдельные слова — чаще всего шум: пропускаем, кроме коротких уточнений.
@@ -367,24 +379,15 @@ public sealed partial class JarvisController : IDisposable
                     Message?.Invoke("Про экран спросите, назвав меня по имени.", NotifyLevel.Info);
                     return;
                 }
-                Message?.Invoke("Думаю…", NotifyLevel.Info);
                 // Снимок экрана — только если в вопросе прямо сказано «экран».
-                byte[]? screen = null;
                 if (raw.Contains("экран", StringComparison.OrdinalIgnoreCase))
                 {
-                    screen = ScreenShot.CaptureJpeg();
-                    Log.Info("Снимок экрана отправляется в NVIDIA");
+                    await AnswerImageAsync(ScreenShot.CaptureJpeg(2560), raw);
+                    return;
                 }
-                var answer = await _ai.AskAsync(raw, screen, followUp);
-                if (answer is not null)
-                {
-                    // Ждать ли продолжения без имени, решает нейросеть.
-                    if (_ai.ExpectsMore) Voice?.KeepDialog();
-                    else Voice?.EndDialog();
-                    LastResult = answer;
-                    Log.Info($"Ответ: «{answer}»");
-                    Reply(answer, NotifyLevel.Info, speech: answer);
-                }
+                Message?.Invoke(AiChat.WantsSolution(raw) ? "Решаю, это может занять пару минут…" : "Думаю…", NotifyLevel.Info);
+                var answer = await _ai.AskAsync(raw, null, followUp);
+                Speak(answer);
                 return;
             }
 
